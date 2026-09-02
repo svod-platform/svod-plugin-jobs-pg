@@ -26,6 +26,10 @@ use svod_kernel::storage::PgPool;
 
 pub mod schema_sql;
 
+/// Подключается наличием базы. Нет `DATABASE_URL` — очереди нет: `enqueue`
+/// в ядре выполнит работу на месте.
+const DATABASE_URL: &str = "DATABASE_URL";
+
 /// Сколько раз пробуем, прежде чем отложить задание насовсем.
 const MAX_ATTEMPTS: i32 = 5;
 
@@ -202,7 +206,16 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
             deps: &[],
             default_enabled: true,
             requires: &[],
-            provides: &[<dyn JobQueue as svod_kernel::platform::Port>::NAME],
+            // Объявляем ровно при том условии, при котором ниже и регистрируем.
+            // Без этого приложение вообще не поднималось без базы: платформа
+            // видела обещанный порт, не находила его в реестре и отказывалась
+            // собирать сборку. Соседи (files, files-s3, cache-redis) написаны
+            // так же — этот плагин из них выбивался.
+            provides: if svod_kernel::config::str_var(DATABASE_URL).is_some() {
+                &[<dyn JobQueue as svod_kernel::platform::Port>::NAME]
+            } else {
+                &[]
+            },
             features: &["jobs"],
         }
     }
@@ -265,5 +278,35 @@ mod tests {
     #[test]
     fn первый_повтор_скоро() {
         assert!(backoff_min(0) <= 1);
+    }
+
+    /// Обещание порта должно совпадать с тем, что плагин реально кладёт в
+    /// реестр. Разошлись — приложение не поднимется вовсе, а не потеряет
+    /// очередь: платформа проверяет это на старте.
+    ///
+    /// Тест держит переменную окружения при себе: гоняется в одиночку
+    /// (`--test-threads=1` не нужен, обе ветки проверяются последовательно).
+    #[test]
+    fn обещание_порта_совпадает_с_условием_регистрации() {
+        use svod_kernel::plugin::Plugin;
+        let было = std::env::var(DATABASE_URL).ok();
+
+        unsafe { std::env::remove_var(DATABASE_URL) };
+        assert!(
+            JobsPgPlugin.manifest().provides.is_empty(),
+            "без базы порт не регистрируется — значит и обещать его нельзя"
+        );
+
+        unsafe { std::env::set_var(DATABASE_URL, "postgres://localhost/x") };
+        assert_eq!(
+            JobsPgPlugin.manifest().provides.len(),
+            1,
+            "с базой очередь есть и должна быть объявлена"
+        );
+
+        match было {
+            Some(v) => unsafe { std::env::set_var(DATABASE_URL, v) },
+            None => unsafe { std::env::remove_var(DATABASE_URL) },
+        }
     }
 }
