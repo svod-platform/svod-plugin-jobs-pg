@@ -115,11 +115,7 @@ impl PgJobQueue {
         let row: Option<JobRow> = jobs::table
             .filter(jobs::run_at.le(now))
             .filter(jobs::attempts.lt(MAX_ATTEMPTS))
-            .filter(
-                jobs::locked_at
-                    .is_null()
-                    .or(jobs::locked_at.lt(stuck)),
-            )
+            .filter(jobs::locked_at.is_null().or(jobs::locked_at.lt(stuck)))
             .order(jobs::run_at.asc())
             .limit(1)
             .for_update()
