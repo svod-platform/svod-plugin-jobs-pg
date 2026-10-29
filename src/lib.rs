@@ -197,7 +197,7 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
         svod_kernel::plugin::PluginManifest {
             id: "jobs-pg",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.1.2, <0.2",
+            kernel: ">=0.2, <0.3",
             name: "Очередь работ (Postgres)",
             deps: &[],
             default_enabled: true,
