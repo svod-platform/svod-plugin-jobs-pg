@@ -22,7 +22,9 @@ use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::jobs::{JobHandler, JobQueue};
+use svod_kernel::platform::Port;
 use svod_kernel::storage::PgPool;
+use svod_kernel::storage::Storage;
 
 pub mod schema_sql;
 
@@ -197,11 +199,11 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
         svod_kernel::plugin::PluginManifest {
             id: "jobs-pg",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: ">=0.1.2, <0.2",
+            kernel: "0.3",
             name: "Очередь работ (Postgres)",
             deps: &[],
             default_enabled: true,
-            requires: &[],
+            requires: &[Storage::NAME],
             // Объявляем ровно при том условии, при котором ниже и регистрируем.
             // Без этого приложение вообще не поднималось без базы: платформа
             // видела обещанный порт, не находила его в реестре и отказывалась
@@ -226,9 +228,9 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
 
     async fn provide_ports(
         &self,
-        storage: &svod_kernel::storage::Storage,
         platform: &mut svod_kernel::platform::Platform,
     ) -> anyhow::Result<()> {
+        let storage = platform.require::<Storage>();
         let Some(pool) = storage.pool() else {
             // Без базы (демо-режим) очереди нет: вызывающие выполнят сами.
             return Ok(());
