@@ -1,6 +1,6 @@
 [package]
 name = "svod-plugin-jobs-pg"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Очередь работ на Postgres: реализация порта JobQueue."
 
