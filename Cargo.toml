@@ -1,21 +1,21 @@
 [package]
 name = "svod-plugin-jobs-pg"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Очередь работ на Postgres: реализация порта JobQueue."
 
 [dependencies]
-svod-kernel = { version = "0.3", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
 async-trait = "0.1"
 anyhow = "1"
 axum = "0.8"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["clock"] }
-diesel = { version = "2.3", default-features = false, features = [
+jiff = "1"
+diesel = { version = "2.4.1", default-features = false, features = [
 	"postgres_backend",
 	"uuid",
-	"chrono",
+	"jiff",
 ] }
-diesel-async = { version = "0.9", features = ["postgres", "deadpool"] }
+diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
