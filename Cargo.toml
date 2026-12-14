@@ -5,7 +5,7 @@ edition = "2024"
 description = "Очередь работ на Postgres: реализация порта JobQueue."
 
 [dependencies]
-svod-kernel = { version = "0.4", registry = "hse-t1-fkn" }
+svod-kernel = { version = "0.4", path = "../svod-kernel" }
 async-trait = "0.1"
 anyhow = "1"
 axum = "0.8"

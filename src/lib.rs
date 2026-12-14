@@ -15,7 +15,7 @@
 //! выполнением и удалением строки, и задание повторится. Обработчик должен это
 //! переживать — как и в любой очереди, где нет распределённой транзакции.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use async_trait::async_trait;
 use diesel::prelude::*;
@@ -27,7 +27,9 @@ use svod_kernel::platform::Port;
 use svod_kernel::storage::PgPool;
 use svod_kernel::storage::Storage;
 
+mod scheduler;
 pub mod schema_sql;
+pub use scheduler::{JobSchedulerPlugin, Schedule};
 
 /// Подключается наличием базы. Нет `DATABASE_URL` — очереди нет: `enqueue`
 /// в ядре выполнит работу на месте.
@@ -57,13 +59,30 @@ diesel::table! {
     }
 }
 
-#[derive(Queryable, Selectable)]
-#[diesel(table_name = jobs)]
+#[derive(QueryableByName)]
 struct JobRow {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
     id: uuid::Uuid,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     kind: String,
+    #[diesel(sql_type = diesel::sql_types::Binary)]
     payload: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     attempts: i32,
+    #[diesel(sql_type = diesel::sql_types::Timestamptz)]
+    locked_at: Timestamp,
+}
+
+#[derive(Queryable, Selectable, Debug)]
+#[diesel(table_name = jobs)]
+pub struct JobStatus {
+    pub id: uuid::Uuid,
+    pub kind: String,
+    pub attempts: i32,
+    pub run_at: Timestamp,
+    pub locked_at: Option<Timestamp>,
+    pub last_error: Option<String>,
+    pub created_at: Timestamp,
 }
 
 /// Пауза перед следующей попыткой: 1, 2, 4, 8… минут.
@@ -83,23 +102,35 @@ pub struct PgJobQueue {
     pool: PgPool,
     handlers: Mutex<HashMap<&'static str, JobHandler>>,
     wakeup: tokio::sync::Notify,
+    started: Once,
 }
+
+svod_kernel::port!(PgJobQueue, "PgJobQueue");
 
 #[async_trait]
 impl JobQueue for PgJobQueue {
     async fn enqueue(&self, kind: &str, payload: Vec<u8>) -> ApiResult<()> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        diesel::insert_into(jobs::table)
-            .values((
-                jobs::id.eq(uuid::Uuid::new_v4()),
-                jobs::kind.eq(kind),
-                jobs::payload.eq(payload),
-            ))
-            .execute(&mut *conn)
+        Self::insert(&mut conn, kind, payload)
             .await
             .map_err(internal)?;
-        self.wakeup.notify_one();
+        self.wake_after_commit();
         Ok(())
+    }
+
+    async fn enqueue_in_transaction(
+        &self,
+        conn: &mut AsyncPgConnection,
+        kind: &str,
+        payload: Vec<u8>,
+    ) -> ApiResult<()> {
+        Self::insert(conn, kind, payload)
+            .await
+            .map_err(|_| AppError::Internal("Failed to insert a transactional job".into()))
+    }
+
+    fn wake_after_commit(&self) {
+        self.wakeup.notify_one();
     }
 
     fn register(&self, kind: &'static str, handler: JobHandler) {
@@ -110,39 +141,92 @@ impl JobQueue for PgJobQueue {
 }
 
 impl PgJobQueue {
+    async fn insert(
+        conn: &mut AsyncPgConnection,
+        kind: &str,
+        payload: Vec<u8>,
+    ) -> diesel::QueryResult<()> {
+        diesel::insert_into(jobs::table)
+            .values((
+                jobs::id.eq(uuid::Uuid::new_v4()),
+                jobs::kind.eq(kind),
+                jobs::payload.eq(payload),
+            ))
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn failed(&self, limit: u16) -> ApiResult<Vec<JobStatus>> {
+        let mut db = self.pool.get().await.map_err(internal)?;
+        jobs::table
+            .filter(jobs::attempts.ge(MAX_ATTEMPTS))
+            .order((jobs::run_at.desc(), jobs::id.asc()))
+            .limit(i64::from(limit))
+            .select(JobStatus::as_select())
+            .load(&mut *db)
+            .await
+            .map_err(internal)
+    }
+
+    pub async fn retry(&self, id: uuid::Uuid) -> ApiResult<bool> {
+        let mut db = self.pool.get().await.map_err(internal)?;
+        let changed = diesel::update(
+            jobs::table
+                .find(id)
+                .filter(jobs::locked_at.is_null())
+                .filter(jobs::attempts.gt(0)),
+        )
+        .set((
+            jobs::attempts.eq(0),
+            jobs::run_at.eq(Timestamp::now()),
+            jobs::last_error.eq(None::<String>),
+        ))
+        .execute(&mut *db)
+        .await
+        .map_err(internal)?;
+        if changed != 0 {
+            self.wakeup.notify_one();
+        }
+        Ok(changed != 0)
+    }
+
+    pub async fn cancel(&self, id: uuid::Uuid) -> ApiResult<bool> {
+        let mut db = self.pool.get().await.map_err(internal)?;
+        diesel::delete(jobs::table.find(id).filter(jobs::locked_at.is_null()))
+            .execute(&mut *db)
+            .await
+            .map(|count| count != 0)
+            .map_err(internal)
+    }
+
     /// Взять одно задание: свободное, чей срок настал, либо брошенное.
     ///
     /// `FOR UPDATE SKIP LOCKED` — чтобы два воркера не взяли одно и то же и при
     /// этом не ждали друг друга.
     async fn take(&self, conn: &mut AsyncPgConnection) -> ApiResult<Option<JobRow>> {
-        let now = Timestamp::now();
-        let stuck = now - SignedDuration::from_mins(STUCK_MIN);
-        let row: Option<JobRow> = jobs::table
-            .filter(jobs::run_at.le(now))
-            .filter(jobs::attempts.lt(MAX_ATTEMPTS))
-            .filter(jobs::locked_at.is_null().or(jobs::locked_at.lt(stuck)))
-            .order(jobs::run_at.asc())
-            .limit(1)
-            .for_update()
-            .skip_locked()
-            .select(JobRow::as_select())
-            .first(conn)
-            .await
-            .optional()
-            .map_err(internal)?;
-        if let Some(r) = &row {
-            diesel::update(jobs::table.find(r.id))
-                .set(jobs::locked_at.eq(now))
-                .execute(conn)
-                .await
-                .map_err(internal)?;
-        }
-        Ok(row)
+        // Выбор и захват должны завершаться в одной транзакции.
+        diesel::sql_query(
+            "WITH ready AS (
+                SELECT id FROM jobs
+                WHERE run_at <= now() AND attempts < $1
+                  AND (locked_at IS NULL OR locked_at < now() - $2 * interval '1 minute')
+                ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE jobs j SET locked_at = now() FROM ready WHERE j.id = ready.id
+             RETURNING j.id, j.kind, j.payload, j.attempts, j.locked_at",
+        )
+        .bind::<diesel::sql_types::Integer, _>(MAX_ATTEMPTS)
+        .bind::<diesel::sql_types::BigInt, _>(STUCK_MIN)
+        .get_result(conn)
+        .await
+        .optional()
+        .map_err(internal)
     }
 
     async fn run_once(&self) -> ApiResult<bool> {
         let mut conn = self.pool.get().await.map_err(internal)?;
-        let Some(job) = self.take(&mut conn).await? else {
+        let Some(mut job) = self.take(&mut conn).await? else {
             return Ok(false);
         };
         let handler = self
@@ -159,14 +243,18 @@ impl PgJobQueue {
         };
         // The handler may need the only connection in a small pool.
         drop(conn);
-        let result = handler(job.payload.clone()).await;
+        let result = handler(std::mem::take(&mut job.payload)).await;
         let mut conn = self.pool.get().await.map_err(internal)?;
         match result {
             Ok(()) => {
-                diesel::delete(jobs::table.find(job.id))
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(internal)?;
+                diesel::delete(
+                    jobs::table
+                        .find(job.id)
+                        .filter(jobs::locked_at.eq(job.locked_at)),
+                )
+                .execute(&mut *conn)
+                .await
+                .map_err(internal)?;
             }
             Err(e) => {
                 self.fail(&mut conn, &job, &e.to_string()).await?;
@@ -184,16 +272,20 @@ impl PgJobQueue {
                 job.kind
             );
         }
-        diesel::update(jobs::table.find(job.id))
-            .set((
-                jobs::attempts.eq(attempts),
-                jobs::run_at.eq(next),
-                jobs::locked_at.eq(None::<Timestamp>),
-                jobs::last_error.eq(err),
-            ))
-            .execute(conn)
-            .await
-            .map_err(internal)?;
+        diesel::update(
+            jobs::table
+                .find(job.id)
+                .filter(jobs::locked_at.eq(job.locked_at)),
+        )
+        .set((
+            jobs::attempts.eq(attempts),
+            jobs::run_at.eq(next),
+            jobs::locked_at.eq(None::<Timestamp>),
+            jobs::last_error.eq(err),
+        ))
+        .execute(conn)
+        .await
+        .map_err(internal)?;
         Ok(())
     }
 }
@@ -217,7 +309,7 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
             // собирать сборку. Соседи (files, files-s3, cache-redis) написаны
             // так же — этот плагин из них выбивался.
             provides: if svod_kernel::config::str_var(DATABASE_URL).is_some() {
-                &[<dyn JobQueue as svod_kernel::platform::Port>::NAME]
+                &[<dyn JobQueue as Port>::NAME, PgJobQueue::NAME]
             } else {
                 &[]
             },
@@ -246,26 +338,42 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
             pool: pool.clone(),
             handlers: Mutex::new(HashMap::new()),
             wakeup: tokio::sync::Notify::new(),
+            started: Once::new(),
         });
-        // Воркер один на процесс. Больше не нужно: узкое место — внешние
-        // службы, а не наша база. Понадобится — SKIP LOCKED это уже позволяет.
-        let worker = q.clone();
-        tokio::spawn(async move {
-            loop {
-                match worker.run_once().await {
-                    // Была работа — сразу за следующей, очередь могла накопиться.
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!("очередь: проход не удался: {e}"),
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(POLL) => (),
-                    _ = worker.wakeup.notified() => (),
-                }
-            }
-        });
-        platform.provide::<dyn JobQueue>(q);
+        platform.provide(q.clone()).provide::<dyn JobQueue>(q);
         Ok(())
+    }
+
+    fn configure(
+        &self,
+        state: &svod_kernel::AppState,
+        _: &svod_kernel::domain::settings::Settings,
+    ) {
+        let Some(queue) = state.get::<PgJobQueue>() else {
+            return;
+        };
+        // configure идёт после wire всех обработчиков и повторяется при смене настроек.
+        queue.started.call_once(|| {
+            let weak = Arc::downgrade(state);
+            tokio::spawn(async move {
+                loop {
+                    let Some(worker) = weak.upgrade().and_then(|state| state.get::<PgJobQueue>())
+                    else {
+                        break;
+                    };
+                    match worker.run_once().await {
+                        // Была работа — сразу за следующей, очередь могла накопиться.
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("очередь: проход не удался: {e}"),
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(POLL) => (),
+                        _ = worker.wakeup.notified() => (),
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -298,7 +406,7 @@ mod tests {
     #[test]
     fn declared_port_matches_registration_condition() {
         use svod_kernel::plugin::Plugin;
-        let было = std::env::var(DATABASE_URL).ok();
+        let original = std::env::var(DATABASE_URL).ok();
 
         unsafe { std::env::remove_var(DATABASE_URL) };
         assert!(
@@ -308,12 +416,12 @@ mod tests {
 
         unsafe { std::env::set_var(DATABASE_URL, "postgres://localhost/x") };
         assert_eq!(
-            JobsPgPlugin.manifest().provides.len(),
-            1,
+            JobsPgPlugin.manifest().provides,
+            &[<dyn JobQueue as Port>::NAME, PgJobQueue::NAME],
             "с базой очередь есть и должна быть объявлена"
         );
 
-        match было {
+        match original {
             Some(v) => unsafe { std::env::set_var(DATABASE_URL, v) },
             None => unsafe { std::env::remove_var(DATABASE_URL) },
         }
