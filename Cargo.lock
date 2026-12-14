@@ -1097,6 +1097,8 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "svod-kernel"
 version = "0.4.0"
+source = "sparse+https://crates.trusted-ai.ru/api/v1/crates/"
+checksum = "20d6d9778ef3dbe88a349c6907a650503e3f17b971e57bd7614c149c50b5a9f7"
 dependencies = [
  "anyhow",
  "async-trait",
