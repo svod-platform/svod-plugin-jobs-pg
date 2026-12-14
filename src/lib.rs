@@ -276,7 +276,7 @@ mod tests {
     /// Пауза растёт, а не остаётся постоянной: частые повторы добивают лежащую
     /// службу и забивают журнал. И не растёт бесконечно — потолок обязателен.
     #[test]
-    fn пауза_растёт_и_имеет_потолок() {
+    fn retry_backoff_grows_until_capped() {
         assert_eq!(backoff_min(1), 2);
         assert_eq!(backoff_min(2), 4);
         assert!(backoff_min(3) < backoff_min(4), "должна расти");
@@ -285,7 +285,7 @@ mod tests {
 
     /// Первая попытка не должна ждать долго: большинство сбоев мгновенные.
     #[test]
-    fn первый_повтор_скоро() {
+    fn first_retry_has_short_delay() {
         assert!(backoff_min(0) <= 1);
     }
 
@@ -296,7 +296,7 @@ mod tests {
     /// Тест держит переменную окружения при себе: гоняется в одиночку
     /// (`--test-threads=1` не нужен, обе ветки проверяются последовательно).
     #[test]
-    fn обещание_порта_совпадает_с_условием_регистрации() {
+    fn declared_port_matches_registration_condition() {
         use svod_kernel::plugin::Plugin;
         let было = std::env::var(DATABASE_URL).ok();
 
