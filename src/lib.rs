@@ -82,6 +82,7 @@ fn internal<E: std::fmt::Display>(e: E) -> AppError {
 pub struct PgJobQueue {
     pool: PgPool,
     handlers: Mutex<HashMap<&'static str, JobHandler>>,
+    wakeup: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -97,6 +98,7 @@ impl JobQueue for PgJobQueue {
             .execute(&mut *conn)
             .await
             .map_err(internal)?;
+        self.wakeup.notify_one();
         Ok(())
     }
 
@@ -155,7 +157,11 @@ impl PgJobQueue {
             self.fail(&mut conn, &job, "нет обработчика").await?;
             return Ok(true);
         };
-        match handler(job.payload.clone()).await {
+        // The handler may need the only connection in a small pool.
+        drop(conn);
+        let result = handler(job.payload.clone()).await;
+        let mut conn = self.pool.get().await.map_err(internal)?;
+        match result {
             Ok(()) => {
                 diesel::delete(jobs::table.find(job.id))
                     .execute(&mut *conn)
@@ -239,6 +245,7 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
         let q = Arc::new(PgJobQueue {
             pool: pool.clone(),
             handlers: Mutex::new(HashMap::new()),
+            wakeup: tokio::sync::Notify::new(),
         });
         // Воркер один на процесс. Больше не нужно: узкое место — внешние
         // службы, а не наша база. Понадобится — SKIP LOCKED это уже позволяет.
@@ -251,7 +258,10 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
                     Ok(false) => {}
                     Err(e) => tracing::warn!("очередь: проход не удался: {e}"),
                 }
-                tokio::time::sleep(POLL).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL) => (),
+                    _ = worker.wakeup.notified() => (),
+                }
             }
         });
         platform.provide::<dyn JobQueue>(q);
