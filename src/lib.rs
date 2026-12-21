@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use jiff::{SignedDuration, Timestamp};
 use svod_kernel::error::{ApiResult, AppError};
 use svod_kernel::jobs::{JobHandler, JobQueue};
 use svod_kernel::platform::Port;
@@ -112,8 +113,8 @@ impl PgJobQueue {
     /// `FOR UPDATE SKIP LOCKED` — чтобы два воркера не взяли одно и то же и при
     /// этом не ждали друг друга.
     async fn take(&self, conn: &mut AsyncPgConnection) -> ApiResult<Option<JobRow>> {
-        let now = chrono::Utc::now();
-        let stuck = now - chrono::Duration::minutes(STUCK_MIN);
+        let now = Timestamp::now();
+        let stuck = now - SignedDuration::from_mins(STUCK_MIN);
         let row: Option<JobRow> = jobs::table
             .filter(jobs::run_at.le(now))
             .filter(jobs::attempts.lt(MAX_ATTEMPTS))
@@ -170,7 +171,7 @@ impl PgJobQueue {
 
     async fn fail(&self, conn: &mut AsyncPgConnection, job: &JobRow, err: &str) -> ApiResult<()> {
         let attempts = job.attempts + 1;
-        let next = chrono::Utc::now() + chrono::Duration::minutes(backoff_min(attempts));
+        let next = Timestamp::now() + SignedDuration::from_mins(backoff_min(attempts));
         if attempts >= MAX_ATTEMPTS {
             tracing::error!(
                 "очередь: «{}» не выполнено за {attempts} попыток, оставляю в таблице: {err}",
@@ -181,7 +182,7 @@ impl PgJobQueue {
             .set((
                 jobs::attempts.eq(attempts),
                 jobs::run_at.eq(next),
-                jobs::locked_at.eq(None::<chrono::DateTime<chrono::Utc>>),
+                jobs::locked_at.eq(None::<Timestamp>),
                 jobs::last_error.eq(err),
             ))
             .execute(conn)
@@ -199,7 +200,7 @@ impl svod_kernel::plugin::Plugin for JobsPgPlugin {
         svod_kernel::plugin::PluginManifest {
             id: "jobs-pg",
             version: env!("CARGO_PKG_VERSION"),
-            kernel: "0.3",
+            kernel: "0.4",
             name: "Очередь работ (Postgres)",
             deps: &[],
             default_enabled: true,
