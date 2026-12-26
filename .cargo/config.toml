@@ -1,4 +1,0 @@
-# Реестр «Свод» (kellnr): нужен, чтобы крейт собирался и публиковался ОТДЕЛЬНО
-# от монорепо продукта.
-[registries.hse-t1-fkn]
-index = "sparse+https://crates.trusted-ai.ru/api/v1/crates/"

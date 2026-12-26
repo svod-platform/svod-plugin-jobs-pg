@@ -2,20 +2,26 @@
 name = "svod-plugin-jobs-pg"
 version = "0.3.0"
 edition = "2024"
-description = "Очередь работ на Postgres: реализация порта JobQueue."
+description = "Postgres job queue: JobQueue port implementation."
+license = "Apache-2.0"
+repository = "https://github.com/svod-platform/svod-plugin-jobs-pg"
 
 [dependencies]
 svod-kernel = { version = "0.4", path = "../svod-kernel" }
 async-trait = "0.1"
 anyhow = "1"
-axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+utoipa = { version = "6", features = ["axum_extras", "uuid"] }
+axum = "0.8.9"
 tracing = "0.1"
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+tokio = { version = "1.55.0", features = ["rt", "time", "macros", "sync"] }
 uuid = { version = "1", features = ["v4"] }
 jiff = "1"
 diesel = { version = "2.4.1", default-features = false, features = [
 	"postgres_backend",
 	"uuid",
 	"jiff",
+	"serde_json",
 ] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
