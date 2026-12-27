@@ -1,30 +1,61 @@
 # svod-plugin-jobs-pg
 
-`JobsPgPlugin` stores jobs in PostgreSQL and starts a worker after handlers are registered. On retry, a handler may receive the same ID. Through `state.get::<PgJobQueue>()`, the application administrator can list `failed(limit)`, retry with `retry(id)`, or cancel an unclaimed job with `cancel(id)`.
+A durable PostgreSQL-backed implementation of SVOD's `JobQueue` and `TrackedJobs` ports. Use the application's existing database instead of deploying a separate job broker.
 
-`JobQueue::enqueue_in_transaction` accepts the connection of an open transaction. After a successful commit, call `wake_after_commit`. The queue does this itself for a regular `enqueue`.
+## Features
 
-`TrackedJobs` uses the same `jobs` table and the same four workers. Queries with an owner require a stable UID and a `JobPolicy`: the connection queue capacity, failure limit, and job duration in seconds. The duration covers waiting, execution, and retries. `retry_tracked` applies the current limits and starts from the original request. Check the owner's access to the source before reading the result.
+- Deferred ordinary jobs with automatic retries and administrator-managed dead letters.
+- Owner-scoped tracked jobs, idempotent submission receipts and paginated results.
+- Shared durable queue across replicas with lease recovery and configurable worker concurrency.
+- Per-class scheduling lanes and optional event notifications for tracked state changes.
+- Transactional enqueueing and graceful draining.
 
-Workers prioritize interactive jobs three times out of four, and when that lane is empty, take an available job from another category. Every five seconds, a worker renews its claim. After 20 seconds without renewal, another replica may take the job. The new page and the next read position are saved in one transaction. A handler may receive a page more than once, so external writes should distinguish retries by the pair of job ID and page number.
+## Getting started
 
-`svod-plugin-scheduler` owns the timer. Register `JobSchedulerPlugin` after `JobsPgPlugin` and register the `reports.refresh` handler through `JobQueue::register` in `wire`:
+Register `JobsPgPlugin` in your product; a PostgreSQL-backed kernel `Storage` is required for the durable queue.
 
 ```rust
-use svod_plugin_jobs_pg::Schedule;
-use svod_plugin_scheduler::JobSchedulerPlugin;
+use svod_kernel::plugin::Plugin;
+use svod_plugin_jobs_pg::JobsPgPlugin;
 
-let scheduler = JobSchedulerPlugin::new(vec![Schedule {
-    name: "daily-reports",
-    kind: "reports.refresh",
-    every_seconds: 86_400,
-    payload: Vec::new(),
-}]);
+fn plugins() -> Vec<Box<dyn Plugin>> {
+    vec![Box::new(JobsPgPlugin)]
+}
 ```
 
-The schedule name is unique across the entire database. The first run is immediate; subsequent runs are measured from the last enqueue. There will be no next run while a job is queued, running, or awaiting a manual retry. Replicas share one schedule record. After downtime, missed intervals are combined into a single run. Disabling `jobs-scheduler` does not delete queued jobs.
+Set `DATABASE_URL` for the host, apply migrations through the normal SVOD startup lifecycle, and register handlers during the product plugin's `wire` hook. With no database, no durable queue is provided. The kernel's ordinary enqueue helper may run work inline instead.
 
-Requires `svod-kernel` version `0.4.x`.
+See the [queue guide](docs/guide.md) for handler registration, worker configuration, tracked jobs and the administrator API. For interval scheduling, use [svod-plugin-scheduler](https://github.com/svod-platform/svod-plugin-scheduler).
+
+## Build from source
+
+SVOD crates currently use sibling-directory Cargo path dependencies. Check out compatible source revisions together rather than assuming these modules are distributed as registry packages. This crate uses kernel 0.4.x and Rust edition 2024. The kernel uses svod-tracing 0.1.x.
+
+Install a current stable Rust toolchain (including rustfmt and Clippy), and the native PostgreSQL development library if required by the kernel dependencies. For Debian or Ubuntu: `sudo apt-get install libpq-dev`.
+
+From a new development directory:
+
+```sh
+git clone https://github.com/svod-platform/svod-tracing.git
+git clone https://github.com/svod-platform/svod-kernel.git
+git clone https://github.com/svod-platform/svod-plugin-jobs-pg.git
+cd svod-plugin-jobs-pg
+cargo test --all
+```
+
+For a product checked out as a sibling directory, add these entries to its `Cargo.toml`:
+
+```toml
+[dependencies]
+svod-kernel = { version = "0.4", path = "../svod-kernel" }
+svod-plugin-jobs-pg = { version = "0.3", path = "../svod-plugin-jobs-pg" }
+```
+
+For development, also run `cargo fmt --all -- --check` and `cargo clippy --all-targets --all-features -- -D warnings`.
+
+See the [SVOD platform overview](https://github.com/svod-platform) for the architecture and complete module list.
+
+See the [SVOD workspace setup and dependency map](https://github.com/svod-platform/.github/blob/main/docs/workspace.md) for the full source checkout.
 
 ## License
 
