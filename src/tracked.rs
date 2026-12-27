@@ -533,15 +533,15 @@ impl PgJobQueue {
             .bind::<BigInt, _>(TRACKED_LEASE_SECS)
             .get_result::<Transition>(db)
             .await.optional()?;
-            if let (Some(change), Some(rows)) = (&change, page) {
-                if change.state == "queued" {
-                    diesel::sql_query("INSERT INTO job_result_pages (job_id, page, rows) VALUES ($1, $2, $3)")
-                        .bind::<SqlUuid, _>(job.id)
-                        .bind::<BigInt, _>(job.progress)
-                        .bind::<Jsonb, _>(rows)
-                        .execute(db)
-                        .await?;
-                }
+            if let (Some(change), Some(rows)) = (&change, page)
+                && change.state == "queued"
+            {
+                diesel::sql_query("INSERT INTO job_result_pages (job_id, page, rows) VALUES ($1, $2, $3)")
+                    .bind::<SqlUuid, _>(job.id)
+                    .bind::<BigInt, _>(job.progress)
+                    .bind::<Jsonb, _>(rows)
+                    .execute(db)
+                    .await?;
             }
             Ok(change)
         }).await.map_err(internal)?;
