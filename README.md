@@ -25,3 +25,9 @@ let scheduler = JobSchedulerPlugin::new(vec![Schedule {
 The schedule name is unique across the entire database. The first run is immediate; subsequent runs are measured from the last enqueue. There will be no next run while a job is queued, running, or awaiting a manual retry. Replicas share one schedule record. After downtime, missed intervals are combined into a single run. Disabling `jobs-scheduler` does not delete queued jobs.
 
 Requires `svod-kernel` version `0.4.x`.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Applications built on SVOD may optionally include the attribution **Powered by SVOD**.
